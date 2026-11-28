@@ -27,18 +27,30 @@ public sealed class MainWindow : Window
     private const int MaxGlobalLogLength = 150_000; // Maximum global log buffer characters (~150KB) to prevent unbounded memory growth
 
     private readonly nint _hwnd;
-    private readonly StackPanel _cardsContainer;
-    private readonly ScrollViewer _cardsScrollViewer;
     private readonly TextBox _exePathBox;
+    private readonly TabView _tabView;
     private readonly TextBox _logConsole;
     private readonly TextBlock _logTitleText;
 
-    private readonly List<LlamaInstanceCard> _cardList = new();
+    // Internal context representing a set tab and its associated instances
+    private sealed class SetTabContext
+    {
+        public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+        public string Name { get; set; } = "New Set";
+        public TabViewItem TabItem { get; set; } = null!;
+        public TextBlock TitleBlock { get; set; } = null!;
+        public Microsoft.UI.Xaml.Shapes.Ellipse RunningIndicator { get; set; } = null!;
+        public StackPanel CardsContainer { get; set; } = null!;
+        public ScrollViewer CardsScrollViewer { get; set; } = null!;
+        public List<LlamaInstanceCard> Cards { get; set; } = new();
+        public int CardCounter = 1;
+    }
+
+    private readonly List<SetTabContext> _setContexts = new();
     private readonly StringBuilder _allLogsBuffer = new();
     private readonly object _logLock = new(); // Thread safety lock for concurrent logging across multiple processes
 
     private LlamaInstanceCard? _selectedLogCard = null;
-    private int _cardCounter = 1;
     private ScrollViewer? _logInternalScrollViewer;
 
     // Periodic batch refresh (100ms throttle): completely decouples high-frequency logs from UI rendering to prevent UI freezes
@@ -64,15 +76,15 @@ public sealed class MainWindow : Window
             Orientation = Orientation.Horizontal,
             Spacing = 8,
             Children =
-        {
-            new FontIcon
             {
-                Glyph = glyph,
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center
-            },
-            new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }
-        }
+                new FontIcon
+                {
+                    Glyph = glyph,
+                    FontSize = 12,
+                    VerticalAlignment = VerticalAlignment.Center
+                },
+                new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }
+            }
         };
         return btn;
     }
@@ -105,29 +117,45 @@ public sealed class MainWindow : Window
         _exePathBox = new TextBox
         {
             PlaceholderText = @"C:\llama.cpp\build\bin\llama-server.exe",
-            Width = 360
+            Width = 320
         };
 
         var browseBtn = CreateIconButton(Symbol.OpenFile, "Browse...");
         browseBtn.Click += async (s, e) => await BrowseExeFileAsync();
 
-
-
-        var addBtn = CreateIconButton(Symbol.Add, "Add Instance");
-        addBtn.Click += (s, e) => AddCard();
-
-        var startAllBtn = CreateFontIconButton("\uE768", "Start All", (Style)Application.Current.Resources["AccentButtonStyle"]);
-        startAllBtn.Click += async (s, e) =>
+        var addBtn = CreateIconButton(Symbol.Add, "Add Card");
+        addBtn.Click += (s, e) =>
         {
-            startAllBtn.IsEnabled = false;
+            var activeSet = GetActiveSetContext();
+            if (activeSet != null) AddCardToSet(activeSet);
+        };
+
+        var startSetBtn = CreateFontIconButton("\uE768", "Start Set", (Style)Application.Current.Resources["AccentButtonStyle"]);
+        startSetBtn.Click += async (s, e) =>
+        {
+            var activeSet = GetActiveSetContext();
+            if (activeSet == null) return;
+
+            startSetBtn.IsEnabled = false;
             try
             {
+                // Stop other running sets to prevent VRAM and port conflicts
+                var runningOtherSets = _setContexts.Where(set => set != activeSet && set.Cards.Any(c => c.IsRunning)).ToList();
+                if (runningOtherSets.Count > 0)
+                {
+                    AppendSystemLog("[Auto-Stop] Stopping other running sets to prevent VRAM / Port conflicts...");
+                    foreach (var other in runningOtherSets)
+                    {
+                        foreach (var card in other.Cards) card.Stop();
+                    }
+                }
+
                 // Create a snapshot with .ToList() to prevent collection modification during iteration
-                foreach (var card in _cardList.ToList())
+                foreach (var card in activeSet.Cards.ToList())
                 {
                     if (card.IsRunning) continue;
 
-                    AppendSystemLog($"Starting Instance #{card.Id}... Waiting for model to load into VRAM.");
+                    AppendSystemLog($"[{activeSet.Name}] Starting Instance #{card.Id}... Waiting for model to load into VRAM.");
                     bool success = await card.StartAsync(TimeSpan.FromSeconds(180));
 
                     if (!success)
@@ -136,17 +164,24 @@ public sealed class MainWindow : Window
                         break;
                     }
 
-                    AppendSystemLog($"Instance #{card.Id} is READY. Proceeding to next instance...");
+                    AppendSystemLog($"[{activeSet.Name}] Instance #{card.Id} is READY. Proceeding to next instance...");
                 }
             }
             finally
             {
-                startAllBtn.IsEnabled = true;
+                startSetBtn.IsEnabled = true;
             }
         };
 
-        var stopAllBtn = CreateFontIconButton("\uEE95", "Stop All");
-        stopAllBtn.Click += (s, e) => { foreach (var card in _cardList) card.Stop(); };
+        var stopSetBtn = CreateFontIconButton("\uEE95", "Stop Set");
+        stopSetBtn.Click += (s, e) =>
+        {
+            var activeSet = GetActiveSetContext();
+            if (activeSet != null)
+            {
+                foreach (var card in activeSet.Cards) card.Stop();
+            }
+        };
 
         var appTitleIcon = new Image
         {
@@ -188,27 +223,31 @@ public sealed class MainWindow : Window
         {
             Orientation = Orientation.Horizontal,
             Spacing = 10,
-            Margin = new Thickness(24, 8, 24, 16),
+            Margin = new Thickness(24, 8, 24, 8),
             Children =
             {
                 new TextBlock { Text = "Server Path:", VerticalAlignment = VerticalAlignment.Center, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
                 _exePathBox,
                 browseBtn,
-                addBtn,
-                startAllBtn,
-                stopAllBtn
+                startSetBtn,
+                stopSetBtn,
+                addBtn
             }
         };
 
         // =========================================================================
-        // 2. Middle dynamic card scroll area
+        // 2. Middle dynamic Set TabView container
         // =========================================================================
-        _cardsContainer = new StackPanel { Spacing = 16 };
-        _cardsScrollViewer = new ScrollViewer
+        _tabView = new TabView
         {
-            Content = _cardsContainer,
-            Margin = new Thickness(24, 0, 24, 12)
+            Margin = new Thickness(24, 0, 24, 8),
+            CanReorderTabs = true,
+            IsAddTabButtonVisible = true
         };
+
+        _tabView.AddTabButtonClick += async (s, e) => await PromptCreateNewSetAsync();
+        _tabView.TabCloseRequested += async (s, e) => await HandleTabCloseAsync(e.Tab);
+        _tabView.SelectionChanged += (s, e) => SaveConfig();
 
         // =========================================================================
         // 3. Bottom live output console panel (explicit Grid layout)
@@ -227,7 +266,7 @@ public sealed class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
             FontFamily = new FontFamily("Consolas, Cascadia Code, Segoe UI"),
             FontSize = 12,
-            Height = 160,
+            Height = 150,
             BorderThickness = new Thickness(0),
             Background = new SolidColorBrush(Colors.Transparent)
         };
@@ -322,12 +361,12 @@ public sealed class MainWindow : Window
 
         Grid.SetRow(customTitleBar, 0);
         Grid.SetRow(topBar, 1);
-        Grid.SetRow(_cardsScrollViewer, 2);
+        Grid.SetRow(_tabView, 2);
         Grid.SetRow(logPanel, 3);
 
         rootGrid.Children.Add(customTitleBar);
         rootGrid.Children.Add(topBar);
-        rootGrid.Children.Add(_cardsScrollViewer);
+        rootGrid.Children.Add(_tabView);
         rootGrid.Children.Add(logPanel);
 
         Content = rootGrid;
@@ -345,6 +384,8 @@ public sealed class MainWindow : Window
                 _isLogDirty = false;
                 RefreshConsoleViewImmediate();
             }
+
+            UpdateSetRunningIndicators();
         };
         _logFlushTimer.Start();
 
@@ -376,71 +417,127 @@ public sealed class MainWindow : Window
             _trayIconManager = null;
             _logFlushTimer.Stop();
             SaveConfig();
-            foreach (var card in _cardList) card.Stop();
+            foreach (var set in _setContexts)
+            {
+                foreach (var card in set.Cards) card.Stop();
+            }
         };
 
         // Initialize and load saved configuration
         LoadConfig();
     }
 
-    /// <summary>
-    /// Restores and activates the main window from the system tray.
-    /// </summary>
-    private void BringToFront()
+    #region Set and Tab Management
+
+    private SetTabContext? GetActiveSetContext()
     {
-        AppWindow.Show();
-        ShowWindow(_hwnd, SW_RESTORE);
-        SetForegroundWindow(_hwnd);
+        if (_tabView.SelectedItem is TabViewItem selectedItem)
+        {
+            return _setContexts.FirstOrDefault(s => s.TabItem == selectedItem);
+        }
+        return null;
     }
 
-    /// <summary>
-    /// Exits the application completely from the tray context menu.
-    /// </summary>
-    private void ExitApplication()
+    private SetTabContext CreateSetTab(string name, string? id = null)
     {
-        _isRealExit = true;
-        Close();
-    }
+        var container = new StackPanel { Spacing = 16 };
+        var scrollViewer = new ScrollViewer
+        {
+            Content = container,
+            Margin = new Thickness(0, 12, 0, 12)
+        };
 
-    public static Button CreateIconButton(Symbol symbol, string text, Style? style = null)
-    {
-        var btn = new Button();
-        if (style != null) btn.Style = style;
+        var titleBlock = new TextBlock
+        {
+            Text = name,
+            VerticalAlignment = VerticalAlignment.Center
+        };
 
-        btn.Content = new StackPanel
+        // Small blue indicator light placed immediately to the left of the close [X] button
+        var indicator = new Microsoft.UI.Xaml.Shapes.Ellipse
+        {
+            Width = 8,                
+            Height = 8,
+            UseLayoutRounding = true,  
+            Fill = new SolidColorBrush(ColorHelper.FromArgb(255, 0, 140, 255)),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 2, 0),
+            Visibility = Visibility.Collapsed
+        };
+        ToolTipService.SetToolTip(indicator, "Models currently running in this set");
+
+        var headerPanel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            Children =
-            {
-                new SymbolIcon(symbol),
-                new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }
-            }
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { titleBlock, indicator }
         };
-        return btn;
+
+        var tabItem = new TabViewItem
+        {
+            Header = headerPanel,
+            Content = scrollViewer,
+            IconSource = new SymbolIconSource { Symbol = Symbol.Folder }
+        };
+
+        var context = new SetTabContext
+        {
+            Id = id ?? Guid.NewGuid().ToString("N")[..8],
+            Name = name,
+            TabItem = tabItem,
+            TitleBlock = titleBlock,
+            RunningIndicator = indicator,
+            CardsContainer = container,
+            CardsScrollViewer = scrollViewer
+        };
+
+        // Context menu for Tab item (Rename, Duplicate)
+        var flyout = new MenuFlyout();
+
+        var renameItem = new MenuFlyoutItem { Text = "Rename Set", Icon = new SymbolIcon(Symbol.Rename) };
+        renameItem.Click += async (s, e) => await ShowRenameSetDialogAsync(context);
+
+        var duplicateItem = new MenuFlyoutItem { Text = "Duplicate Set", Icon = new SymbolIcon(Symbol.Copy) };
+        duplicateItem.Click += (s, e) => DuplicateSet(context);
+
+        flyout.Items.Add(renameItem);
+        flyout.Items.Add(duplicateItem);
+        tabItem.ContextFlyout = flyout;
+
+        _setContexts.Add(context);
+        _tabView.TabItems.Add(tabItem);
+
+        return context;
     }
 
-    private async Task BrowseExeFileAsync()
+    private void UpdateSetRunningIndicators()
     {
-        var picker = new FileOpenPicker();
-        picker.FileTypeFilter.Add(".exe");
-
-        InitializeWithWindow.Initialize(picker, _hwnd);
-
-        var file = await picker.PickSingleFileAsync();
-        if (file != null)
+        foreach (var set in _setContexts)
         {
-            _exePathBox.Text = file.Path;
-            AppendSystemLog($"Set Server Path: {file.Path}");
+            bool isAnyRunning = false;
+            for (int i = 0; i < set.Cards.Count; i++)
+            {
+                if (set.Cards[i].IsRunning)
+                {
+                    isAnyRunning = true;
+                    break;
+                }
+            }
+
+            var targetVisibility = isAnyRunning ? Visibility.Visible : Visibility.Collapsed;
+            if (set.RunningIndicator.Visibility != targetVisibility)
+            {
+                set.RunningIndicator.Visibility = targetVisibility;
+            }
         }
     }
 
-    private void AddCard(InstanceConfig? config = null)
+    private void AddCardToSet(SetTabContext setContext, InstanceConfig? config = null)
     {
-        int id = config?.Id ?? _cardCounter++;
-        if (id >= _cardCounter)
+        int id = config?.Id ?? setContext.CardCounter++;
+        if (id >= setContext.CardCounter)
         {
-            _cardCounter = id + 1;
+            setContext.CardCounter = id + 1;
         }
 
         var card = new LlamaInstanceCard(id, () => _exePathBox.Text, AppendCardLog, _hwnd);
@@ -453,7 +550,7 @@ public sealed class MainWindow : Window
         card.ViewLogRequested += c =>
         {
             _selectedLogCard = c;
-            _logTitleText.Text = $"Live Output Console (Instance #{c.Id})";
+            _logTitleText.Text = $"Live Output Console ([{setContext.Name}] #{c.Id})";
             RefreshConsoleViewImmediate();
         };
 
@@ -466,23 +563,111 @@ public sealed class MainWindow : Window
                 RefreshConsoleViewImmediate();
             }
 
-            _cardList.Remove(c);
-            _cardsContainer.Children.Remove(c);
-
-            if (_cardList.Count == 0)
-            {
-                _cardCounter = 1;
-            }
-
+            setContext.Cards.Remove(c);
+            setContext.CardsContainer.Children.Remove(c);
             SaveConfig();
         };
 
-        _cardList.Add(card);
-        _cardsContainer.Children.Add(card);
+        setContext.Cards.Add(card);
+        setContext.CardsContainer.Children.Add(card);
 
-        _cardsContainer.UpdateLayout();
-        _cardsScrollViewer.ChangeView(null, _cardsScrollViewer.ScrollableHeight, null);
+        setContext.CardsContainer.UpdateLayout();
+        setContext.CardsScrollViewer.ChangeView(null, setContext.CardsScrollViewer.ScrollableHeight, null);
     }
+
+    private async Task PromptCreateNewSetAsync()
+    {
+        var input = new TextBox { Text = $"Set {_setContexts.Count + 1}", PlaceholderText = "e.g. Gemma + Embedding" };
+        var dialog = new ContentDialog
+        {
+            Title = "New Instance Set",
+            Content = input,
+            PrimaryButtonText = "Create",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            string setName = string.IsNullOrWhiteSpace(input.Text) ? $"Set {_setContexts.Count + 1}" : input.Text.Trim();
+            var newSet = CreateSetTab(setName);
+            AddCardToSet(newSet);
+            _tabView.SelectedItem = newSet.TabItem;
+            SaveConfig();
+        }
+    }
+
+    private async Task ShowRenameSetDialogAsync(SetTabContext set)
+    {
+        var input = new TextBox { Text = set.Name };
+        var dialog = new ContentDialog
+        {
+            Title = "Rename Instance Set",
+            Content = input,
+            PrimaryButtonText = "Save",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            string newName = string.IsNullOrWhiteSpace(input.Text) ? set.Name : input.Text.Trim();
+            set.Name = newName;
+            set.TitleBlock.Text = newName;
+            SaveConfig();
+        }
+    }
+
+    private void DuplicateSet(SetTabContext sourceSet)
+    {
+        var clonedSet = CreateSetTab($"{sourceSet.Name} (Copy)");
+        foreach (var card in sourceSet.Cards)
+        {
+            AddCardToSet(clonedSet, card.GetConfig());
+        }
+        _tabView.SelectedItem = clonedSet.TabItem;
+        SaveConfig();
+    }
+
+    private async Task HandleTabCloseAsync(TabViewItem tab)
+    {
+        var context = _setContexts.FirstOrDefault(s => s.TabItem == tab);
+        if (context == null) return;
+
+        if (context.Cards.Any(c => c.IsRunning))
+        {
+            var warnDialog = new ContentDialog
+            {
+                Title = "Set is Running",
+                Content = $"Instances in '{context.Name}' are currently running. Stop them before deleting?",
+                PrimaryButtonText = "Stop and Delete",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = Content.XamlRoot
+            };
+
+            if (await warnDialog.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+
+        foreach (var c in context.Cards) c.Stop();
+
+        _setContexts.Remove(context);
+        _tabView.TabItems.Remove(tab);
+
+        // Keep at least one default set if all tabs are deleted
+        if (_setContexts.Count == 0)
+        {
+            var defSet = CreateSetTab("Default Set");
+            AddCardToSet(defSet);
+            _tabView.SelectedItem = defSet.TabItem;
+        }
+
+        SaveConfig();
+    }
+
+    #endregion
 
     #region Local JSON Persistence
 
@@ -490,10 +675,17 @@ public sealed class MainWindow : Window
     {
         try
         {
+            var activeSet = GetActiveSetContext();
             var config = new AppConfig
             {
                 ServerPath = _exePathBox.Text.Trim(),
-                Instances = _cardList.Select(c => c.GetConfig()).ToList()
+                SelectedSetId = activeSet?.Id ?? string.Empty,
+                Sets = _setContexts.Select(s => new InstanceSet
+                {
+                    Id = s.Id,
+                    Name = s.Name,
+                    Instances = s.Cards.Select(c => c.GetConfig()).ToList()
+                }).ToList()
             };
 
             var options = new JsonSerializerOptions { WriteIndented = true };
@@ -519,12 +711,32 @@ public sealed class MainWindow : Window
                 {
                     _exePathBox.Text = config.ServerPath ?? string.Empty;
 
-                    if (config.Instances != null && config.Instances.Count > 0)
+                    // Handle new Sets structure
+                    if (config.Sets != null && config.Sets.Count > 0)
                     {
-                        foreach (var inst in config.Instances)
+                        foreach (var setConfig in config.Sets)
                         {
-                            AddCard(inst);
+                            var setTab = CreateSetTab(setConfig.Name, setConfig.Id);
+                            if (setConfig.Instances != null && setConfig.Instances.Count > 0)
+                            {
+                                foreach (var inst in setConfig.Instances) AddCardToSet(setTab, inst);
+                            }
+                            else
+                            {
+                                AddCardToSet(setTab);
+                            }
                         }
+
+                        var target = _setContexts.FirstOrDefault(s => s.Id == config.SelectedSetId) ?? _setContexts.FirstOrDefault();
+                        if (target != null) _tabView.SelectedItem = target.TabItem;
+                        return;
+                    }
+                    // Backward compatibility: Convert legacy flat instance list into default set
+                    else if (config.Instances != null && config.Instances.Count > 0)
+                    {
+                        var defSet = CreateSetTab("Default Set");
+                        foreach (var inst in config.Instances) AddCardToSet(defSet, inst);
+                        _tabView.SelectedItem = defSet.TabItem;
                         return;
                     }
                 }
@@ -535,8 +747,10 @@ public sealed class MainWindow : Window
             AppendSystemLog($"[WARN] Failed to load config.json: {ex.Message}");
         }
 
-        // If no configuration file exists, add a default empty instance card
-        AddCard();
+        // If no configuration file exists, add a default empty instance card in a default set
+        var defaultSet = CreateSetTab("Default Set");
+        AddCardToSet(defaultSet);
+        _tabView.SelectedItem = defaultSet.TabItem;
     }
 
     #endregion
@@ -615,6 +829,59 @@ public sealed class MainWindow : Window
 
     #endregion
 
+    /// <summary>
+    /// Restores and activates the main window from the system tray.
+    /// </summary>
+    private void BringToFront()
+    {
+        AppWindow.Show();
+        ShowWindow(_hwnd, SW_RESTORE);
+        SetForegroundWindow(_hwnd);
+    }
+
+    /// <summary>
+    /// Exits the application completely from the tray context menu.
+    /// </summary>
+    private void ExitApplication()
+    {
+        _isRealExit = true;
+        Close();
+    }
+
+    public static Button CreateIconButton(Symbol symbol, string text, Style? style = null)
+    {
+        var btn = new Button();
+        if (style != null) btn.Style = style;
+
+        btn.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            Children =
+            {
+                new SymbolIcon(symbol),
+                new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }
+            }
+        };
+        return btn;
+    }
+
+    private async Task BrowseExeFileAsync()
+    {
+        var picker = new FileOpenPicker();
+        picker.FileTypeFilter.Add(".exe");
+
+        InitializeWithWindow.Initialize(picker, _hwnd);
+
+        var file = await picker.PickSingleFileAsync();
+        if (file != null)
+        {
+            _exePathBox.Text = file.Path;
+            AppendSystemLog($"Set Server Path: {file.Path}");
+            SaveConfig();
+        }
+    }
+
     private void SetupWindowStyle()
     {
         string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
@@ -629,7 +896,7 @@ public sealed class MainWindow : Window
         // Update title bar button theme
         UpdateTitleBarTheme();
 
-        int newWidth = 1350;
+        int newWidth = 1380;
         int newHeight = 920;
         AppWindow.Resize(new Windows.Graphics.SizeInt32(newWidth, newHeight));
 
