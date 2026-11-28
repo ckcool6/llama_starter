@@ -130,7 +130,7 @@ public sealed class MainWindow : Window
             if (activeSet != null) AddCardToSet(activeSet);
         };
 
-        var startSetBtn = CreateFontIconButton("\uE768", "Start Set", (Style)Application.Current.Resources["AccentButtonStyle"]);
+        var startSetBtn = CreateFontIconButton("\uE768", "Start Group", (Style)Application.Current.Resources["AccentButtonStyle"]);
         startSetBtn.Click += async (s, e) =>
         {
             var activeSet = GetActiveSetContext();
@@ -173,7 +173,7 @@ public sealed class MainWindow : Window
             }
         };
 
-        var stopSetBtn = CreateFontIconButton("\uEE95", "Stop Set");
+        var stopSetBtn = CreateFontIconButton("\uEE95", "Stop Group");
         stopSetBtn.Click += (s, e) =>
         {
             var activeSet = GetActiveSetContext();
@@ -494,10 +494,10 @@ public sealed class MainWindow : Window
         // Context menu for Tab item (Rename, Duplicate)
         var flyout = new MenuFlyout();
 
-        var renameItem = new MenuFlyoutItem { Text = "Rename Set", Icon = new SymbolIcon(Symbol.Rename) };
+        var renameItem = new MenuFlyoutItem { Text = "Rename Group", Icon = new SymbolIcon(Symbol.Rename) };
         renameItem.Click += async (s, e) => await ShowRenameSetDialogAsync(context);
 
-        var duplicateItem = new MenuFlyoutItem { Text = "Duplicate Set", Icon = new SymbolIcon(Symbol.Copy) };
+        var duplicateItem = new MenuFlyoutItem { Text = "Duplicate Group", Icon = new SymbolIcon(Symbol.Copy) };
         duplicateItem.Click += (s, e) => DuplicateSet(context);
 
         flyout.Items.Add(renameItem);
@@ -577,10 +577,10 @@ public sealed class MainWindow : Window
 
     private async Task PromptCreateNewSetAsync()
     {
-        var input = new TextBox { Text = $"Set {_setContexts.Count + 1}", PlaceholderText = "e.g. Gemma + Embedding" };
+        var input = new TextBox { Text = $"Group {_setContexts.Count + 1}", PlaceholderText = "e.g. Gemma + Embedding" };
         var dialog = new ContentDialog
         {
-            Title = "New Instance Set",
+            Title = "New Instance Group",
             Content = input,
             PrimaryButtonText = "Create",
             CloseButtonText = "Cancel",
@@ -590,7 +590,7 @@ public sealed class MainWindow : Window
 
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
         {
-            string setName = string.IsNullOrWhiteSpace(input.Text) ? $"Set {_setContexts.Count + 1}" : input.Text.Trim();
+            string setName = string.IsNullOrWhiteSpace(input.Text) ? $"Group {_setContexts.Count + 1}" : input.Text.Trim();
             var newSet = CreateSetTab(setName);
             AddCardToSet(newSet);
             _tabView.SelectedItem = newSet.TabItem;
