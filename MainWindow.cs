@@ -461,7 +461,7 @@ public sealed class MainWindow : Window
             UseLayoutRounding = true,  
             Fill = new SolidColorBrush(ColorHelper.FromArgb(255, 0, 140, 255)),
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 2, 0),
+            Margin = new Thickness(0, 0, 6, 0),
             Visibility = Visibility.Collapsed
         };
         ToolTipService.SetToolTip(indicator, "Models currently running in this set");
@@ -470,7 +470,7 @@ public sealed class MainWindow : Window
         {
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { titleBlock, indicator }
+            Children = { indicator, titleBlock }
         };
 
         var tabItem = new TabViewItem
