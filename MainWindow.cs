@@ -512,6 +512,8 @@ public sealed class MainWindow : Window
 
     private void UpdateSetRunningIndicators()
     {
+        bool isAnyRunningGlobal = false;
+
         foreach (var set in _setContexts)
         {
             bool isAnyRunning = false;
@@ -520,6 +522,7 @@ public sealed class MainWindow : Window
                 if (set.Cards[i].IsRunning)
                 {
                     isAnyRunning = true;
+                    isAnyRunningGlobal = true;
                     break;
                 }
             }
@@ -530,6 +533,9 @@ public sealed class MainWindow : Window
                 set.RunningIndicator.Visibility = targetVisibility;
             }
         }
+
+        // Synchronize active tray icon state with running status across all instance groups
+        _trayIconManager?.SetRunningState(isAnyRunningGlobal);
     }
 
     private void AddCardToSet(SetTabContext setContext, InstanceConfig? config = null)

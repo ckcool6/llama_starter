@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace llamaStarter;
@@ -38,19 +39,148 @@ public sealed class TrayIconManager : IDisposable
     private bool _isCreated;
     private const nuint SubclassId = 999;
 
+    // Dual-state icons and status tracking
+    private nint _hNormalIcon = nint.Zero;
+    private nint _hActiveIcon = nint.Zero;
+    private bool _isRunningState = false;
+    private readonly string _baseTooltip;
+
     public event Action? RestoreRequested;
     public event Action? ExitRequested;
 
     public TrayIconManager(nint hwnd, string tooltip)
     {
         _hwnd = hwnd;
+        _baseTooltip = tooltip;
         _subclassProc = WindowSubclassHandler;
+
+        // Initialize base icon and synthesize badged active icon in memory
+        InitializeIcons();
 
         // Subclass the Win32 window procedure to listen for tray notifications
         SetWindowSubclass(_hwnd, _subclassProc, SubclassId, 0);
 
         // Create the system tray icon
         CreateTrayIcon(tooltip);
+    }
+
+    private void InitializeIcons()
+    {
+        _hNormalIcon = LoadNormalAppIcon();
+
+        // Synthesize an active badge indicator over the base icon entirely in-memory
+        _hActiveIcon = CreateActiveBadgedIcon(_hNormalIcon);
+    }
+
+    private nint LoadNormalAppIcon()
+    {
+        string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+        if (File.Exists(iconPath))
+        {
+            int cx = GetSystemMetrics(49); // SM_CXSMICON
+            int cy = GetSystemMetrics(50); // SM_CYSMICON
+            nint hIcon = LoadImage(nint.Zero, iconPath, 1 /* IMAGE_ICON */, cx, cy, 0x0010 /* LR_LOADFROMFILE */);
+            if (hIcon != nint.Zero) return hIcon;
+        }
+
+        nint fallback = ExtractIcon(nint.Zero, Environment.ProcessPath ?? string.Empty, 0);
+        if (fallback == nint.Zero || fallback == 1)
+        {
+            fallback = LoadIcon(nint.Zero, (nint)32512); // IDI_APPLICATION
+        }
+        return fallback;
+    }
+
+    /// <summary>
+    /// Synthesizes an active status icon in memory by overlaying a luminous green badge in the bottom-right corner.
+    /// </summary>
+    private static nint CreateActiveBadgedIcon(nint hBaseIcon)
+    {
+        if (hBaseIcon == nint.Zero) return nint.Zero;
+
+        if (!GetIconInfo(hBaseIcon, out ICONINFO ii)) return hBaseIcon;
+
+        nint hdcScreen = GetDC(nint.Zero);
+        nint hdcMem = CreateCompatibleDC(hdcScreen);
+
+        try
+        {
+            // Retrieve dimensions of the base icon
+            BITMAP bm = new();
+            GetObject(ii.hbmColor, Marshal.SizeOf<BITMAP>(), out bm);
+            int width = bm.bmWidth;
+            int height = bm.bmHeight;
+
+            BITMAPINFO bmi = new();
+            bmi.bmiHeader.biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>();
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height; // Top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = 0;  // BI_RGB
+
+            int[] pixels = new int[width * height];
+            GetDIBits(hdcMem, ii.hbmColor, 0, (uint)height, pixels, ref bmi, 0);
+
+            // Adaptive sizing: badge diameter is approximately 38% of the icon width
+            int dotDiameter = Math.Max(5, (int)(width * 0.38));
+            int radius = dotDiameter / 2;
+            int centerX = width - radius - 1;
+            int centerY = height - radius - 1;
+
+            int rInnerSq = (radius - 1) * (radius - 1);
+            int rOuterSq = (radius + 1) * (radius + 1);
+
+            // Rasterize circular indicator badge pixel-by-pixel
+            for (int y = Math.Max(0, centerY - radius - 1); y < Math.Min(height, centerY + radius + 2); y++)
+            {
+                for (int x = Math.Max(0, centerX - radius - 1); x < Math.Min(width, centerX + radius + 2); x++)
+                {
+                    int dx = x - centerX;
+                    int dy = y - centerY;
+                    int distSq = dx * dx + dy * dy;
+
+                    if (distSq <= rInnerSq)
+                    {
+                        // Inner green core with subtle specular highlight at top-left
+                        if (dx <= 0 && dy <= 0 && distSq <= (rInnerSq / 2))
+                        {
+                            pixels[y * width + x] = unchecked((int)0xFF69F0AE); // Specular highlight
+                        }
+                        else
+                        {
+                            pixels[y * width + x] = unchecked((int)0xFF00E676); // Emerald neon green
+                        }
+                    }
+                    else if (distSq <= rOuterSq)
+                    {
+                        // Outer dark border to ensure high contrast against both light and dark taskbars
+                        pixels[y * width + x] = unchecked((int)0xFF121212);
+                    }
+                }
+            }
+
+            // Write modified 32-bit ARGB pixels back into the color bitmap
+            SetDIBits(hdcMem, ii.hbmColor, 0, (uint)height, pixels, ref bmi, 0);
+
+            // Clear corresponding mask bits to black (0 = opaque) to prevent legacy clipping
+            SelectObject(hdcMem, ii.hbmMask);
+            PatBlt(hdcMem, centerX - radius - 1, centerY - radius - 1, (radius + 1) * 2, (radius + 1) * 2, 0x00000042 /* BLACKNESS */);
+
+            // Create and return the synthesized active icon handle
+            return CreateIconIndirect(ref ii);
+        }
+        catch
+        {
+            return hBaseIcon;
+        }
+        finally
+        {
+            DeleteDC(hdcMem);
+            ReleaseDC(nint.Zero, hdcScreen);
+            DeleteObject(ii.hbmColor);
+            DeleteObject(ii.hbmMask);
+        }
     }
 
     private void CreateTrayIcon(string tooltip)
@@ -62,11 +192,39 @@ public sealed class TrayIconManager : IDisposable
             uID = 1,
             uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage = (int)WM_TRAYICON,
-            hIcon = GetAppIcon(),
+            hIcon = _hNormalIcon,
             szTip = tooltip.Length > 127 ? tooltip[..127] : tooltip
         };
 
         _isCreated = Shell_NotifyIcon(NIM_ADD, ref nid);
+    }
+
+    /// <summary>
+    /// Dynamically toggles between normal and active tray icons based on whether instances are running.
+    /// </summary>
+    public void SetRunningState(bool isRunning)
+    {
+        // Avoid redundant Win32 modifications if state has not changed
+        if (!_isCreated || _isRunningState == isRunning) return;
+
+        _isRunningState = isRunning;
+        nint targetIcon = isRunning ? _hActiveIcon : _hNormalIcon;
+        if (targetIcon == nint.Zero) targetIcon = _hNormalIcon;
+
+        string tipText = isRunning ? $"{_baseTooltip} [Running]" : _baseTooltip;
+        if (tipText.Length > 127) tipText = tipText[..127];
+
+        var nid = new NOTIFYICONDATA
+        {
+            cbSize = Marshal.SizeOf<NOTIFYICONDATA>(),
+            hWnd = _hwnd,
+            uID = 1,
+            uFlags = NIF_ICON | NIF_TIP,
+            hIcon = targetIcon,
+            szTip = tipText
+        };
+
+        Shell_NotifyIcon(NIM_MODIFY, ref nid);
     }
 
     private nint WindowSubclassHandler(nint hWnd, uint uMsg, nint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData)
@@ -116,30 +274,6 @@ public sealed class TrayIconManager : IDisposable
         }
     }
 
-    private nint _hLoadedIcon = nint.Zero;
-
-    private nint GetAppIcon()
-    {
-        string iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
-        if (System.IO.File.Exists(iconPath))
-        {
-            int cx = GetSystemMetrics(49);
-            int cy = GetSystemMetrics(50);
-            _hLoadedIcon = LoadImage(nint.Zero, iconPath, 1, cx, cy, 0x0010);
-            if (_hLoadedIcon != nint.Zero)
-            {
-                return _hLoadedIcon;
-            }
-        }
-
-        nint hIcon = ExtractIcon(nint.Zero, Environment.ProcessPath ?? string.Empty, 0);
-        if (hIcon == nint.Zero || hIcon == 1)
-        {
-            hIcon = LoadIcon(nint.Zero, (nint)32512); // IDI_APPLICATION
-        }
-        return hIcon;
-    }
-
     /// <summary>
     /// Displays a native system tray notification banner.
     /// </summary>
@@ -177,10 +311,17 @@ public sealed class TrayIconManager : IDisposable
 
         RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
 
-        if (_hLoadedIcon != nint.Zero)
+        // Free loaded native icon handles
+        if (_hNormalIcon != nint.Zero)
         {
-            DestroyIcon(_hLoadedIcon);
-            _hLoadedIcon = nint.Zero;
+            DestroyIcon(_hNormalIcon);
+            _hNormalIcon = nint.Zero;
+        }
+
+        if (_hActiveIcon != nint.Zero && _hActiveIcon != _hNormalIcon)
+        {
+            DestroyIcon(_hActiveIcon);
+            _hActiveIcon = nint.Zero;
         }
     }
 
@@ -216,6 +357,50 @@ public sealed class TrayIconManager : IDisposable
     {
         public int X;
         public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO
+    {
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public nint hbmMask;
+        public nint hbmColor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAP
+    {
+        public int bmType;
+        public int bmWidth;
+        public int bmHeight;
+        public int bmWidthBytes;
+        public ushort bmPlanes;
+        public ushort bmBitsPixel;
+        public nint bmBits;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER bmiHeader;
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -265,6 +450,42 @@ public sealed class TrayIconManager : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(nint hIcon);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetIconInfo(nint hIcon, out ICONINFO piconinfo);
+
+    [DllImport("user32.dll")]
+    private static extern nint CreateIconIndirect(ref ICONINFO piconinfo);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetDC(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(nint hWnd, nint hDC);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateCompatibleDC(nint hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteDC(nint hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(nint hObject);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint SelectObject(nint hdc, nint hgdiobj);
+
+    [DllImport("gdi32.dll")]
+    private static extern int GetObject(nint hgdiobj, int cbBuffer, out BITMAP lpvObject);
+
+    [DllImport("gdi32.dll")]
+    private static extern int GetDIBits(nint hdc, nint hbm, uint start, uint cLines, [Out] int[] lpvBits, ref BITMAPINFO lpbmi, uint usage);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetDIBits(nint hdc, nint hbm, uint start, uint cLines, [In] int[] lpvBits, ref BITMAPINFO lpbmi, uint usage);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool PatBlt(nint hdc, int nXLeft, int nYLeft, int nWidth, int nHeight, uint dwRop);
 
     #endregion
 }
