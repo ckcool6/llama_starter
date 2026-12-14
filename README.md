@@ -1,6 +1,11 @@
 <div align="center">
   <img src=".github/assets/icon.png" width="120" alt="Logo">
   <h1>Llama Starter</h1>
+
+  [![Latest Release](https://img.shields.io/github/v/release/ckcool6/llama_starter?style=flat-square&logo=github&color=238636)](https://github.com/ckcool6/llama_starter/releases)
+  [![Platform](https://img.shields.io/badge/platform-Windows-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/ckcool6/llama_starter)
+  [![Downloads](https://img.shields.io/github/downloads/ckcool6/llama_starter/total?style=flat-square&logo=github&color=0969da)](https://github.com/ckcool6/llama_starter/releases)
+  [![License](https://img.shields.io/github/license/ckcool6/llama_starter?style=flat-square&color=f0883e)](LICENSE)
 </div>
 
 ## Intro
@@ -20,7 +25,5 @@ You can download the latest version from the [Releases](https://github.com/ckcoo
 - **Minimize to system tray**
 
 ## License
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 This project is licensed under the [MIT License](LICENSE).
