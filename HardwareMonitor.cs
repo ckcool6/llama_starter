@@ -19,10 +19,12 @@ public record ProcessMetrics(
 
 public static class HardwareMonitor
 {
-    private static double _cachedTotalVramMb = 0;
+    private const uint PDH_MORE_DATA = 0x800007D2;
+    private const uint PDH_REFRESHCOUNTERS = 0x00000004;
+
+    private static readonly double _cachedTotalVramMb;
     private static readonly ConcurrentDictionary<int, ProcessGpuTracker> _trackers = new();
     private static readonly GlobalVramTracker _globalVramTracker = new();
-
 
     static HardwareMonitor()
     {
@@ -97,7 +99,7 @@ public static class HardwareMonitor
         {
             try
             {
-                var p = Process.GetProcessById(pid);
+                using var p = Process.GetProcessById(pid);
                 if (p.HasExited)
                 {
                     if (_trackers.TryRemove(pid, out var t)) t.Dispose();
@@ -126,13 +128,48 @@ public static class HardwareMonitor
         );
     }
 
+    private static string[] ExpandWildCardPaths(string wildcardPath)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            uint bufferSize = 0;
+            uint flags = attempt == 0 ? PDH_REFRESHCOUNTERS : 0;
+            uint status = PdhExpandWildCardPath(nint.Zero, wildcardPath, nint.Zero, ref bufferSize, flags);
+            if (bufferSize == 0 || (status != 0 && status != PDH_MORE_DATA))
+            {
+                return Array.Empty<string>();
+            }
+
+            nint buffer = Marshal.AllocHGlobal((int)(bufferSize * 2));
+            try
+            {
+                status = PdhExpandWildCardPath(nint.Zero, wildcardPath, buffer, ref bufferSize, 0);
+                if (status == 0 && bufferSize > 0)
+                {
+                    string expanded = Marshal.PtrToStringUni(buffer, (int)bufferSize) ?? string.Empty;
+                    return expanded.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+                }
+
+                if (status != PDH_MORE_DATA)
+                {
+                    break;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        return Array.Empty<string>();
+    }
+
     /// <summary>
     /// Reads the total dedicated VRAM consumed across all processes on the primary GPU adapter.
     /// </summary>
     private static double QueryGlobalUsedVram()
     {
         return _globalVramTracker.GetUsedVramMb();
-
     }
 
     private sealed class GlobalVramTracker : IDisposable
@@ -150,36 +187,14 @@ public static class HardwareMonitor
 
         private void InitQuery()
         {
-
             if (PdhOpenQuery(nint.Zero, nint.Zero, out _query) != 0) return;
 
-            uint bufferSize = 0;
-            string pathPattern = "\\GPU Adapter Memory(*)\\Dedicated Usage";
-            PdhExpandWildCardPath(nint.Zero, pathPattern, nint.Zero, ref bufferSize, 0);
-
-            if (bufferSize > 0)
+            var paths = ExpandWildCardPaths("\\GPU Adapter Memory(*)\\Dedicated Usage");
+            foreach (var path in paths)
             {
-                nint buffer = Marshal.AllocHGlobal((int)(bufferSize * 2));
-                try
+                if (PdhAddEnglishCounter(_query, path, nint.Zero, out nint counter) == 0)
                 {
-                    if (PdhExpandWildCardPath(nint.Zero, pathPattern, buffer, ref bufferSize, 0) == 0)
-                    {
-                        string expanded = Marshal.PtrToStringUni(buffer) ?? string.Empty;
-                        var paths = expanded.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-
-                        foreach (var path in paths)
-                        {
-
-                            if (PdhAddEnglishCounter(_query, path, nint.Zero, out nint counter) == 0)
-                            {
-                                _counters.Add(counter);
-                            }
-                        }
-                    }
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
+                    _counters.Add(counter);
                 }
             }
         }
@@ -188,7 +203,6 @@ public static class HardwareMonitor
         {
             lock (_lock)
             {
-
                 if ((DateTime.UtcNow - _lastSampleTime).TotalMilliseconds < 800)
                 {
                     return _lastValueMb;
@@ -198,7 +212,6 @@ public static class HardwareMonitor
                 {
                     return 0;
                 }
-
 
                 if (PdhCollectQueryData(_query) == 0)
                 {
@@ -232,7 +245,6 @@ public static class HardwareMonitor
             _counters.Clear();
         }
     }
-
 
     private sealed class ProcessGpuTracker : IDisposable
     {
@@ -269,33 +281,17 @@ public static class HardwareMonitor
 
         private void AddCountersForPattern(string wildcardPath, List<nint> targetList)
         {
-            uint bufferSize = 0;
-            PdhExpandWildCardPath(nint.Zero, wildcardPath, nint.Zero, ref bufferSize, 0);
-            if (bufferSize == 0) return;
-
-            nint buffer = Marshal.AllocHGlobal((int)(bufferSize * 2));
-            try
+            var paths = ExpandWildCardPaths(wildcardPath);
+            foreach (var path in paths)
             {
-                if (PdhExpandWildCardPath(nint.Zero, wildcardPath, buffer, ref bufferSize, 0) == 0)
+                if (!_knownPaths.Contains(path))
                 {
-                    string expanded = Marshal.PtrToStringUni(buffer) ?? string.Empty;
-                    var paths = expanded.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-                    foreach (var path in paths)
+                    if (PdhAddEnglishCounter(_query, path, nint.Zero, out nint counter) == 0)
                     {
-                        if (!_knownPaths.Contains(path))
-                        {
-                            if (PdhAddEnglishCounter(_query, path, nint.Zero, out nint counter) == 0)
-                            {
-                                _knownPaths.Add(path);
-                                targetList.Add(counter);
-                            }
-                        }
+                        _knownPaths.Add(path);
+                        targetList.Add(counter);
                     }
                 }
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
             }
         }
 
@@ -319,15 +315,18 @@ public static class HardwareMonitor
                 return;
             }
 
-            double engineSum = 0;
+            double maxEnginePercent = 0;
             foreach (var counter in _engineCounters)
             {
                 if (PdhGetFormattedCounterValue(counter, 0x00000200 /* PDH_FMT_DOUBLE */, out _, out var val) == 0)
                 {
-                    engineSum += val.doubleValue;
+                    if (val.doubleValue > maxEnginePercent)
+                    {
+                        maxEnginePercent = val.doubleValue;
+                    }
                 }
             }
-            gpuPercent = Math.Clamp(engineSum, 0.0, 100.0);
+            gpuPercent = Math.Clamp(maxEnginePercent, 0.0, 100.0);
 
             double vramBytes = 0;
             foreach (var counter in _vramCounters)
